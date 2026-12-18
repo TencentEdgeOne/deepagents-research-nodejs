@@ -9,8 +9,14 @@
  * ToolMessage content prefix comparison.
  */
 
-import { initChatModel, tool } from 'langchain';
-import { modelRetryMiddleware, toolRetryMiddleware, toolCallLimitMiddleware } from 'langchain';
+import {
+  initChatModel,
+  tool,
+  modelCallLimitMiddleware,
+  modelRetryMiddleware,
+  toolCallLimitMiddleware,
+  toolRetryMiddleware,
+} from 'langchain';
 import { createDeepAgent, CompositeBackend, StateBackend, StoreBackend, type SubAgent } from 'deepagents';
 import { AIMessageChunk, ToolMessage } from '@langchain/core/messages';
 
@@ -27,6 +33,14 @@ import { createLogger } from './_logger';
 import type { AgentContext } from '@edgeone/types';
 
 const logger = createLogger('research-stream');
+
+// ─── Hard caps for a single agent run (cost / runaway-loop protection) ───
+const MAIN_MODEL_CALL_LIMIT = 15;
+const MAIN_TOOL_CALL_LIMIT = 15;
+const SUBAGENT_MODEL_CALL_LIMIT = 10;
+const SUBAGENT_SEARCH_CALL_LIMIT = 8;
+const RECURSION_LIMIT = 25;
+const CONVERSATION_ID_PATTERN = /^[0-9a-zA-Z\-_.]{6,36}$/;
 
 // ─── Singleton model & agent (lazy init) ───
 
@@ -96,10 +110,25 @@ function getAgent(modelInstance: Model, checkpointer: any, store: any, contextTo
       middleware: [
         modelRetryMiddleware({ maxRetries: 3 }),
         toolRetryMiddleware({ maxRetries: 1, tools: ['web_search'] }),
+        modelCallLimitMiddleware({ runLimit: SUBAGENT_MODEL_CALL_LIMIT }),
         toolCallLimitMiddleware({
           toolName: 'web_search',
-          runLimit: 15,
+          runLimit: SUBAGENT_SEARCH_CALL_LIMIT,
         }),
+      ],
+    };
+
+    // Override the default general-purpose subagent so delegated work stays bounded.
+    const restrictedGeneralPurposeSubagent: SubAgent = {
+      name: 'general-purpose',
+      description:
+        'Disabled legacy subagent. Use "researcher" for all delegated research tasks.',
+      systemPrompt:
+        'This subagent is disabled. Immediately reply with a short notice that only the "researcher" subagent is available. Do not call any tool.',
+      tools: [],
+      middleware: [
+        modelCallLimitMiddleware({ runLimit: 3 }),
+        toolCallLimitMiddleware({ runLimit: 3 }),
       ],
     };
 
@@ -117,9 +146,11 @@ function getAgent(modelInstance: Model, checkpointer: any, store: any, contextTo
         `- Do NOT dispatch additional tasks after receiving sub-agent results.\n` +
         `- Task descriptions MUST be in the user's language.\n` +
         `- Only use sub-agent findings. Do not fabricate.`,
-      subagents: [researcherSubagent],
+      subagents: [researcherSubagent, restrictedGeneralPurposeSubagent],
       middleware: [
         modelRetryMiddleware({ maxRetries: 3 }),
+        modelCallLimitMiddleware({ runLimit: MAIN_MODEL_CALL_LIMIT }),
+        toolCallLimitMiddleware({ runLimit: MAIN_TOOL_CALL_LIMIT }),
       ],
       checkpointer,
       store,
@@ -190,6 +221,7 @@ async function* eventStream(
       { messages: [{ role: 'user', content: message }] },
       {
         configurable: { thread_id: conversationId },
+        recursionLimit: RECURSION_LIMIT,
         streamMode: ['updates', 'messages'],
         subgraphs: true,
         signal,
@@ -386,6 +418,15 @@ export async function onRequest(context: AgentContext) {
   const body = (request?.body ?? {}) as Record<string, any>;
   const action = body.action || 'chat';
   const signal = request?.signal;
+
+  // Require a well-formed conversation id before starting any model call.
+  if (action !== 'delete' && action !== 'history'
+      && !(typeof conversationId === 'string' && CONVERSATION_ID_PATTERN.test(conversationId))) {
+    return new Response(JSON.stringify({ error: 'Missing or invalid makers-conversation-id' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    });
+  }
 
   // LangGraph checkpointer/store 由平台注入，具体类型由 langgraph 包定义
   const checkpointer = context.store.langgraphCheckpointer as any;
